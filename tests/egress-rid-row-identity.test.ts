@@ -27,9 +27,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { diffEgressView, egressReplay, EGRESS_SYSTEM_MSGID, type EgressViewRow } from "../src/storage/egress-state.ts";
+import { diffEgressView, egressReplay, EGRESS_SYSTEM_MSGID, EgressStateCorruptError, type EgressViewRow } from "../src/storage/egress-state.ts";
 import { recordEgressTurn, recordEgressGenerationOrphan, EgressChainAnchorError, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
-import { stampEgressRids } from "../src/server/egress-lane-io.ts";
+import { stampEgressRids, stampFlowNumbers } from "../src/server/egress-lane-io.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 
 process.env.BILI_PERSIST_ZSTD = "0";
@@ -459,6 +459,70 @@ test("#9013 ingressEgressRows: the fork case binds by rid ALONE on the stamp leg
     const reminted = [M("child-x", TAG(5) + "hello")] as unknown as StampMsgs;
     const stamped = stampEgressRids(mockStore, sid, reminted, undefined);
     assert.equal(stamped[0]!.ledgerSeq, 5, "the reminted row binds the EXISTING rid 5 — no phantom number");
+});
+
+test("#9029 ingressEgressRows: a corrupt (unreadable) view fails closed — the stamp leg propagates the fault instead of passing un-stamped rows to the kernel", () => {
+    // A view that cannot be read (state corruption — e.g. a pos jump, which
+    // egressStateView rejects with EgressStateCorruptError). The per-row rid
+    // pass is the AUTHORITATIVE numbering leg and has no id-path fallback on
+    // the egress plane: returning the input untouched would hand the kernel
+    // rows carrying NO ledgerSeq, which the kernel ref allocator then faults on
+    // with a misleading "missing ledgerSeq" error (#9029) — or, before that
+    // fix, silently minted its own numbers (the flow/kernel divergence this
+    // retires). Fail closed: the corruption surfaces HERE, at the leg that read
+    // the view, not downstream as a phantom-numbering fault. (The compress
+    // face no longer reads the view at all — since #9052 it bakes the row's
+    // STRUCTURED rid at source (stampFlowNumbers), so there is nothing here
+    // to fail open.)
+    const corruptView = () => {
+        throw new EgressStateCorruptError("s-9029-failclosed", "pos jump 7 != 3");
+    };
+    const mockStore = { egressStateView: corruptView, egressStateMaxRid: () => 0 } as unknown as Parameters<typeof stampEgressRids>[0];
+    type StampMsgs = Parameters<typeof stampEgressRids>[2];
+    const msgs = [M("u1", "q")] as unknown as StampMsgs;
+    assert.throws(
+        () => stampEgressRids(mockStore, "s-9029-failclosed", msgs, undefined),
+        /egress-state corrupt/,
+        "a corrupt view fails closed at the stamp leg — the fault propagates instead of un-stamped rows reaching the kernel",
+    );
+});
+
+test("#9052 stampFlowNumbers: the compress face bakes the row's STRUCTURED rid — no store, no view, no table, no id parsing; h_ and host rows are numbered exactly like every other row", () => {
+    // #9052 retired the msgid-keyed table AND the id-parse attempt that first
+    // replaced it: the rid is a STRUCTURED field on the flow row (row.rid),
+    // baked onto the core as ledgerSeq. The rid never comes from parsing an id
+    // string, so an h_ or host id row is numbered exactly as precisely as an
+    // r<rid> row — the record leg numbers EVERY row (#8908) and the number
+    // travels WITH the row. The fail-open vs fail-closed asymmetry with the
+    // authoritative rid leg (ingressEgressRows) is gone with the view read:
+    // there is no view here to fail on. (replaces the #9030 fail-open pin)
+    type Rebuilt = Parameters<typeof stampFlowNumbers>[0];
+    const rebuilt = [
+        M("r1", "q"),
+        M("h_0000000000000003", "a legacy content hash"),
+        M("u3", "a legacy host id"),
+        M("acp_summary_b7", "the carrier", "assistant"),
+    ] as unknown as Rebuilt;
+    const rows: EgressViewRow[] = [
+        { msgid: "", rid: 1, tokens: 1, type: "text", bytes: "", direction: "req" },
+        { msgid: "", rid: 2, tokens: 1, type: "text", bytes: "", direction: "req" },
+        { msgid: "u3", rid: 3, tokens: 1, type: "text", bytes: "", direction: "req" },
+        { msgid: "", rid: 4, tokens: 1, type: "acp_summary", bytes: "", direction: "req" },
+    ];
+    const out = stampFlowNumbers(rebuilt, rows);
+    assert.equal(out[0]!.ledgerSeq, 1, "the r1 row bakes structured rid 1");
+    assert.equal(out[1]!.ledgerSeq, 2, "an h_ id row bakes its row's structured rid 2 — never parsed, never degraded");
+    assert.equal(out[2]!.ledgerSeq, 3, "a host id row bakes its row's structured rid 3");
+    assert.equal(out[1]!.id, "r2", "a non-carrier row re-keys to its kernel-space id r<rid>");
+    assert.equal(out[3]!.id, "acp_summary_b7", "the carrier keeps its kernel identity — it has no rid-backed ref");
+    assert.equal(out[3]!.ledgerSeq, 4, "the carrier still carries its booked rid — it never re-enters fresh and drifts (#9004/#9010)");
+    // the reference contract: a row with no usable rid passes its element
+    // through untouched, and a no-op run returns the SAME array reference.
+    const noRidRows: EgressViewRow[] = [{ msgid: "", tokens: 1, type: "text", bytes: "", direction: "req" }];
+    const noRidMsgs = [M("r9", "x")] as unknown as Rebuilt;
+    const passthrough = stampFlowNumbers(noRidMsgs, noRidRows);
+    assert.equal(passthrough[0], noRidMsgs[0], "a row with no usable rid passes its element through untouched");
+    assert.equal(stampFlowNumbers(out, rows), out, "a no-op re-bake returns the same array reference");
 });
 
 test("chain guard: the server-driven reanchor round is exempt — a create carrying previous_response_id re-prepares (retire + re-record) instead of faulting chain_anchor_unresolved (review B Minor-1)", () => {

@@ -619,6 +619,10 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
         // direction and fork-cutoff guards are KEPT: they prevent a WRONG bind
         // (cross-direction / post-fork-point), they are not identity fallbacks.
         // They narrow WHERE a declared rid may bind; they never create a bind.
+        // #9014: the fork cutoff and its view position are loop-invariant —
+        // hoist the lookup out of the per-candidate loop (mirrors upsertEgressRows).
+        const cut = opts?.matchCutoffRid;
+        const cutPos = cut !== undefined && cut > 0 ? prevByRid.get(cut) : undefined;
         for (let j = 0; j < next.length; j++) {
             const r = next[j];
             if (r.msgid === EGRESS_SYSTEM_MSGID) continue;
@@ -637,8 +641,17 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
             if (pd !== undefined && r.direction !== undefined && pd !== r.direction) continue;
             // #8841: a fork child never binds a fresh row onto a post-fork-point
             // occurrence (the parent's tail is not the child's lineage).
-            const cut = opts?.matchCutoffRid;
-            if (cut !== undefined && cut > 0 && typeof prev[i].rid === "number" && prev[i].rid > cut) continue;
+            // #9014: evaluated BY VIEW POSITION, not by numeric rid —
+            // egress_base_rid (the tail) deliberately skips higher-numbered
+            // mid-view rows (fold carriers, re-inserted rows) that sit EARLIER in
+            // the view, so a numeric `prev[i].rid > cut` rejects them and
+            // re-mints them every turn. cutPos = the cutoff row's view position;
+            // a row at or before it binds. When the cutoff row is not in prev
+            // (retired), the numeric compare is the fallback. Mirrors
+            // upsertEgressRows' guard exactly.
+            if (cut !== undefined && cut > 0 && typeof prev[i].rid === "number") {
+                if (cutPos !== undefined ? i > cutPos : prev[i].rid! > cut) continue;
+            }
             spinePrev.set(j, i);
             consumed.add(i);
         }
@@ -777,23 +790,28 @@ export function upsertEgressRows(
     }
     let prevSystem: EgressViewRow | undefined;
     const prevByRid = new Map<number, EgressViewRow>();
-    const prevByMsgid = new Map<string, EgressViewRow>();
-    for (const r of prev) {
+    // #9014: view position of each addressable prev row. The fork cutoff is
+    // evaluated BY POSITION, not by numeric rid: egress_base_rid (the tail)
+    // deliberately skips higher-numbered mid-view rows — fold carriers,
+    // re-inserted rows — that sit EARLIER in the view, so a numeric
+    // `existing.rid <= cut` rejects them and re-mints them every turn.
+    const prevPosByRid = new Map<number, number>();
+    for (const [pi, r] of prev.entries()) {
         if (r.msgid === EGRESS_SYSTEM_MSGID) {
             if (prevSystem === undefined) prevSystem = r;
-        } else {
-            if (typeof r.rid === "number" && r.rid >= 1 && !prevByRid.has(r.rid)) {
-                prevByRid.set(r.rid, r);
-            }
-            // Last-wins on a duplicate msgid: a fork can book the same kernel id
-            // (acp_summary_bN) on two branches; the row a re-rendered carrier must
-            // re-bind to is the most-recently booked one (#9003).
-            if (r.msgid !== "") prevByMsgid.set(r.msgid, r);
+        } else if (typeof r.rid === "number" && r.rid >= 1 && !prevByRid.has(r.rid)) {
+            prevByRid.set(r.rid, r);
+            prevPosByRid.set(r.rid, pi);
         }
     }
     const consumed = new Set<number>();
     const ops: EgressOp[] = [];
     let last: number | null = null;
+    // #9014: the #8841 fork cutoff row's view position (undefined when the
+    // cutoff row is not in prev — retired — and the numeric compare is the
+    // fallback inside the bind guard).
+    const cut = opts?.matchCutoffRid;
+    const cutPos = cut !== undefined && cut >= 1 ? prevPosByRid.get(cut) : undefined;
     for (const r of next) {
         if (r.msgid === EGRESS_SYSTEM_MSGID) {
             // System row (rid 0): the positional carrier, never retired. A
@@ -813,44 +831,27 @@ export function upsertEgressRows(
             last = 0;
             continue;
         }
-        // #9003: a rendered summary CARRIER (type "acp_summary", kernel id
-        // acp_summary_bN) is booked ONCE — at compress time, by the fold
-        // (#8896, diffEgressView: the only path that emits D). The kernel never
-        // issues the carrier a rid, so the rid-bind below can never bind it and
-        // it would re-enter as a fresh I on EVERY turn: one carrier per turn,
-        // never retired — the gate's 266-carrier / 0-D ledger. Each re-entry
-        // mints a fresh rid, the outbound prefix re-renders with a fresh <acp>
-        // ref at the carrier, the upstream radix prefix forks and the prompt
-        // cache dies (full prefill every turn). The record-leg upsert must not
-        // re-enter a fold-owned carrier: skip it — but keep the `after` chain
-        // running through the carrier's BOOKED ledger rid, so rows that follow
-        // the carrier in the conversation anchor on the carrier and not on the
-        // row before the fold. A carrier NOT in prev (the fold has not booked
-        // it: empty-ledger first turn, or a fold path that does not book —
-        // preflight, loop-core compress, a failed fold booking) FALLS THROUGH
-        // to the normal fresh-I bind below and is booked ONCE here, so the
-        // carrier never vanishes from ledger/wire (the egress-serve byte-
-        // identity contract); every later turn finds it in prevByMsgid and
-        // skips — the once-only guarantee holds for both booking paths.
-        // #9013 note: this is the ONE msgid-keyed lookup left in the ledger —
-        // acp_summary_bN is a KERNEL-space handle (the kernel mints it and
-        // never issues the carrier a rid), not a client identity: stable by
-        // construction, a fork duplicate is last-wins (#9003), and an idless
-        // client never mints one. It stays until the kernel issues carriers a
-        // rid (or the fold tags them at booking).
-        if (r.type === "acp_summary") {
-            const booked = prevByMsgid.get(r.msgid);
-            if (booked !== undefined && typeof booked.rid === "number") {
-                r.rid = booked.rid;
-                consumed.add(booked.rid);
-                last = booked.rid;
-                continue;
-            }
-            // Unbooked: fall through to the fresh-I bind (booked once, here).
-        }
-        // Bind by rid: the declared acp tag first, else the server-issued
-        // r<rid> the ingress stamped. No rid → the row enters fresh (I).
-        const bindRid = r.declaredRid ?? r.rid;
+        // #9004: a rendered summary CARRIER (type "acp_summary") carries its own
+        // rid now. The kernel stamps block.carrierRid onto the carrier as
+        // ledgerSeq (prune renderSummary), and buildEgressViewRows turns that into
+        // r.rid, so the carrier binds BY RID below like any other message — the
+        // msgid-keyed lookup #9016 left for carriers is gone, and the carrier is a
+        // first-class flow row visible to every rid-addressing path (citation,
+        // replay, block-coordinate resolution). The `after` chain runs through the
+        // carrier's rid (the bind below sets `last`). A carrier with NO rid — a
+        // block booked before this change, or one the kernel has not stamped yet —
+        // has no bind target and falls through to the fresh-I path: it mints one
+        // number that the fold/record sync writes back to block.carrierRid, so the
+        // NEXT turn carries it and binds. That is a one-time jitter on a legacy
+        // carrier (it sits beside the old booked row until the next fold retires
+        // that row), never an accumulation — the #9003 loop needs a re-MINT every
+        // turn, and the sync backfill ends that after one turn.
+        // Bind by rid: the SERVER-ISSUED r<rid> first (the rid IS the sole
+        // numbering authority — #9030), the declared acp tag only as fallback
+        // for id-less rows. Binding by the tag first lets a re-minted/divergent
+        // tag (id r2 tagged m00003) bind the WRONG ledger row (#9021); the
+        // server-stamped id is the row's real address.
+        const bindRid = r.rid ?? r.declaredRid;
         const existing = bindRid !== undefined && bindRid >= 1 ? prevByRid.get(bindRid) : undefined;
         let bound = false;
         if (existing !== undefined && !consumed.has(existing.rid!)) {
@@ -863,9 +864,17 @@ export function upsertEgressRows(
             // onto a post-fork-point occurrence (the parent's tail is not
             // the child's lineage).
             const pd = existing.direction;
-            const cut = opts?.matchCutoffRid;
             const dirOk = pd === undefined || r.direction === undefined || pd === r.direction;
-            const cutOk = cut === undefined || cut <= 0 || typeof existing.rid !== "number" || existing.rid <= cut;
+            // #9014: the #8841 fork cutoff is evaluated BY VIEW POSITION, not by
+            // numeric rid. egress_base_rid (the tail) deliberately skips
+            // higher-numbered mid-view rows — fold carriers, re-inserted rows —
+            // that sit EARLIER in the view, so a numeric `existing.rid <= cut`
+            // rejects them and re-mints them every turn. cutPos = the cutoff
+            // row's view position; a row at or before it binds. When the cutoff
+            // row is not in prev (retired), the numeric compare is the fallback.
+            const existingPos = prevPosByRid.get(existing.rid!);
+            const cutOk = cut === undefined || cut <= 0 || typeof existing.rid !== "number"
+                || (cutPos !== undefined ? existingPos !== undefined && existingPos <= cutPos : existing.rid <= cut);
             if (dirOk && cutOk) {
                 const boundRid = existing.rid!;
                 r.rid = boundRid;
@@ -880,6 +889,27 @@ export function upsertEgressRows(
             }
         }
         if (bound) continue;
+        // #9004: a carrier whose bind a guard REJECTED must NOT re-mint. The
+        // reachable fault window: egress_base_rid (the cutoff) points at a row
+        // that is no longer in the live view (retired — e.g. a fold retired the
+        // acked tail and the reply failed before the next ack landed, or a
+        // reanchor / fork-child window), so cutPos is undefined and the numeric
+        // fallback rejects the carrier whose booked rid sits above that stale
+        // base. Re-minting would re-open #9003's accumulation loop: the upsert
+        // emits no D, so the old booked row stays in the ledger, the carrier's
+        // ledgerSeq still points at it, the bind is rejected again, and the
+        // carrier count grows by one every turn (the 266-carrier/0-D ledger →
+        // prompt-cache death #9003 fixed). Fall back to #9003's skip semantics: the
+        // carrier is already ledgered at its booked rid, and every rid-
+        // addressing path (citation, replay, block-coordinate resolution)
+        // reads the LEDGER, so #9004's goal — the carrier visible to rid
+        // logic — holds. An UNBOOKED carrier (existing === undefined) is
+        // untouched and mints fresh below (#9010: book once, never vanish).
+        if (existing !== undefined && r.type === "acp_summary") {
+            consumed.add(existing.rid!);
+            last = existing.rid!;
+            continue;
+        }
         // Fresh row (unbound, or a bind a guard rejected): I above the frontier.
         // The prev counterpart is NOT retired — the upsert emits no D (#8908:
         // D comes only from the compress fold).
@@ -892,13 +922,24 @@ export function upsertEgressRows(
         // bind. A row with no rid at all (kernel output) allocates above the
         // frontier.
         let insRid: number;
-        if (existing === undefined && typeof r.rid === "number" && r.rid >= 1) {
+        // #9021: the stamped rid STANDS only if NO live prev row and NO row already
+        // bound this pass carries that number. The old check keyed on
+        // `existing === undefined` where `existing` was looked up by bindRid
+        // (the declared tag), so a row whose stamped rid collided with a DIFFERENT
+        // live row stood the colliding number → egressReplay "duplicate row id" →
+        // the whole req batch was soft-dropped (silent history loss). Reallocate
+        // above the frontier instead.
+        if (existing === undefined && typeof r.rid === "number" && r.rid >= 1
+                && !prevByRid.has(r.rid) && !consumed.has(r.rid)) {
             insRid = r.rid;
             if (insRid > rid) rid = insRid;
         } else {
             insRid = ++rid;
         }
         r.rid = insRid;
+        // #9021 (NIT-1): claim the number so a SECOND row stamped with the same
+        // rid this pass cannot fresh-I it too (egressReplay would see a duplicate).
+        consumed.add(insRid);
         const ins: InsertOp = { type: "I", rid: insRid, msgid: r.msgid, after: last, tokens: r.tokens, typeTag: r.type, direction: r.direction ?? "req", bytes: r.bytes };
         if (r.role !== undefined) ins.role = r.role;
         if (r.partNum !== undefined) ins.partNum = r.partNum;
