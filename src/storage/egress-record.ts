@@ -47,7 +47,7 @@
  * corrupted/truncated log).
  */
 
-import { diffEgressView, upsertEgressRows, egressReplay, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressConcurrentWriteError, type EgressDirection, type EgressOp, type EgressViewRow } from "./egress-state.js";
+import { diffEgressView, upsertEgressRows, egressReplay, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressConcurrentWriteError, type EgressDirection, type EgressOp, type EgressViewRow, type InsertOp, type UpdateOp } from "./egress-state.js";
 import { buildEgressBlockSnapshots, diffBlockSet, serializeKstateConstants, serializeKstateResidual, type EgressBlockLedgerInput, type EgressBlockOp, type EgressBlockSnapshot } from "./egress-block.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import type { EgressFoldBlockWrite } from "./egress-fold.js";
@@ -60,6 +60,7 @@ import { acpTag, classifyType } from "../../kernel/src/render-refs.js";
 import type { CoreMessage } from "../../kernel/src/types.js";
 import { isDeepStrictEqual } from "node:util";
 import { isResponsesTurnSeparatorId } from "../turn-separator.js";
+import { peekResponseAnchor } from "../resid-stash.js";
 
 // #8908: fork children copy the parent's WHOLE flow (ruling 7439), so the
 // parent tail past the fork point sits in the child's egress state. The normal
@@ -319,6 +320,11 @@ function assertEgressOpsInvariants(
      *  emergency-truncation latch declared it clipped this session. A non-system
      *  U on one of those rids is server-side rendering, not client drift. */
     truncatedRids?: ReadonlySet<number>,
+    /** #9176 (source-based): the set of ledger rids the KERNEL's reasoning
+     *  blank node declared it blanked in this compress (fold). A non-system U
+     *  on one of those rids is the kernel's own reclaim (blanking an already-
+     *  booked reasoning row), not client drift. */
+    reasoningBlankRids?: ReadonlySet<number>,
 ): void {
     // Ruling 2026-12-18 (egress rid-only): a U row is an ERROR on armed lanes —
     // accepted rows are frozen; the only legitimate U is the system row (rid 0,
@@ -358,9 +364,14 @@ function assertEgressOpsInvariants(
                 // #9013 audit: the id field alone changed on a rid-bound row —
                 // a re-identification (fork re-render), not content drift.
                 loggerLog("info", `[egress] #9013 id-remint U exempted (id field only, rid-bound): session=${sessionId} rid=${op.rid} bytes=${op.bytes.length}`);
+            } else if (isReasoningBlankU(op, reasoningBlankRids)) {
+                // #9176 audit: the fold's reasoning reclaim — the kernel blanked
+                // an already-booked reasoning row (text -> "") and declared the
+                // rid; server-side rendering by provenance, never by bytes.
+                loggerLog("info", `[egress] #9176 reasoning-blank U exempted (fold reclaim provenance): session=${sessionId} rid=${op.rid} bytes=${op.bytes.length}`);
             } else {
                 throw new EgressInvariantFaultError(
-                    `unauthorized update on ledger row rid ${op.rid} — accepted bytes are frozen; the only U is the system row (sentinel rid 0)`,
+                    `unauthorized update on ledger row rid ${op.rid} — accepted bytes are frozen; the only U are the system row (sentinel rid 0), kernel truncation, id remint, tag-only, and reasoning reclaim`,
                 );
             }
         }
@@ -380,14 +391,20 @@ function assertEgressOpsInvariants(
 // rid is a full-mode fault. The armed U-gate above only inspects ops, so an
 // identical-bytes re-write (no U) slips past it; this closes that hole. Only the
 // system row is exempt — no other fallbacks (owner: 先红后修).
-function assertNoFullDuplicateWrites(prev: EgressViewRow[], next: EgressViewRow[]): void {
+function assertNoFullDuplicateWrites(prev: EgressViewRow[], next: EgressViewRow[], reasoningBlankRids?: ReadonlySet<number>): void {
     const rids = new Set<number>();
     for (const row of prev) if (row.msgid !== EGRESS_SYSTEM_MSGID && typeof row.rid === "number" && row.rid >= 1) rids.add(row.rid);
     for (const row of next) {
         if (row.msgid === EGRESS_SYSTEM_MSGID) continue;
         const hit = row.declaredRid !== undefined && rids.has(row.declaredRid) ? row.declaredRid
             : row.rid !== undefined && rids.has(row.rid) ? row.rid : undefined;
-        if (hit !== undefined) throw new EgressInvariantFaultError(`full-duplicate write to existing ledger row rid ${hit} — egress is incremental by default; re-writing an accepted (frozen) rid is a full-mode fault`);
+        if (hit !== undefined) {
+            // #9176: the fold-time reasoning reclaim re-writes a reasoning row the
+            // kernel DECLARED it blanked (reasoningBlankRids). That U is reclaim
+            // provenance, not a full-mode rewrite — exempt exactly those rids.
+            if (reasoningBlankRids !== undefined && reasoningBlankRids.has(hit)) continue;
+            throw new EgressInvariantFaultError(`full-duplicate write to existing ledger row rid ${hit} — egress is incremental by default; re-writing an accepted (frozen) rid is a full-mode fault`);
+        }
     }
 }
 
@@ -429,6 +446,13 @@ export interface EgressSourceMsg {
      *  structural-key match then keeps it a single row (no spurious U/I).
      *  Stripped from the recorded bytes, never serialized. */
     orphan?: boolean;
+    /** #9293: the upstream response id (resid) to stamp as this row's msgid
+     *  at record time — the responses WS delta relay's tail anchor (the
+     *  ledger-resident counterpart of Claude threads' tail). A recording hint
+     *  like orphan/direction: stripped from the recorded bytes, never
+     *  serialized. Set by the responses capture path only; res rows without it
+     *  keep the "" orphan sentinel. */
+    responseAnchor?: string;
     /** #8774: the row's SOURCE DIRECTION, decided at record time by where
      *  the row came from — never inferred from a diff afterwards: 'req' =
      *  the client sent the row (its request conversation), 'res' = the
@@ -513,9 +537,12 @@ export function buildEgressViewRows(
         // `orphan` (record-at-generation marker) is likewise a recording
         // hint, never part of the recorded bytes — strip it from a COPY so
         // the caller's message array is never mutated.
-        const record = (m.ledgerSeq !== undefined || m.orphan || m.direction !== undefined || m.cacheControl !== undefined || (m as { wireIndex?: unknown }).wireIndex !== undefined) ? Object.assign({}, m) : m;
+        const record = (m.ledgerSeq !== undefined || m.orphan || m.direction !== undefined || m.cacheControl !== undefined || m.responseAnchor !== undefined || (m as { wireIndex?: unknown }).wireIndex !== undefined) ? Object.assign({}, m) : m;
         delete (record as { ledgerSeq?: number }).ledgerSeq;
         delete (record as { orphan?: boolean }).orphan;
+        // #9293: responseAnchor is a recording hint (the resid stamped into
+        // this row's msgid); like orphan/direction it never rides into bytes.
+        delete (record as { responseAnchor?: string }).responseAnchor;
         // wireIndex is a volatile wire-element POSITION stamp — the wire codecs
         // re-stamp it on every parse and rebuildAppendPrefix re-renders it
         // contiguously for the outbound wire. It is NOT message content.
@@ -538,7 +565,7 @@ export function buildEgressViewRows(
         delete (record as { cacheControl?: unknown }).cacheControl;
         // Path A (discussions/7836): the STORED msgid is the element id — the
         // client-facing identity, one per message — not the per-core #pN id.
-        // The kernel core KEEPS its #pN id (compression/CCR need per-core
+        // The kernel core KEEPS its #pN id (compression needs per-core
         // uniqueness); this coarsens the op-log msgid so storage aligns with
         // the protocol (the client resends element ids) and shares one msgid
         // across a message's parts. The shared msgid is safe because
@@ -602,7 +629,10 @@ export function buildEgressViewRows(
             // pass to match the echoed row back to this orphan. Non-orphans use
             // the server-issued identity mapping above (#8514): h_ ids demote to
             // "" (the server-issued rid is the identity), host ids pass through.
-            msgid: m.orphan ? "" : msgid,
+            // #9293: a res row carrying a responseAnchor stamps the upstream
+            // response id (resid) as its msgid — the ledger-resident chain tail
+            // for the responses delta relay. Other orphans keep the "" sentinel.
+            msgid: m.orphan ? (m.responseAnchor ?? "") : msgid,
             ...(serverRid !== undefined ? { rid: serverRid } : {}),
             // #9004: the carrier (acp_summary) carries its booked rid as
             // ledgerSeq — the kernel stamps block.carrierRid onto the
@@ -864,6 +894,18 @@ function isKernelTruncationU(op: EgressOp, truncatedRids: ReadonlySet<number> | 
     return truncatedRids.has(op.rid);
 }
 
+// #9176: PROVENANCE check for the fold's reasoning reclaim — mirrors
+// isKernelTruncationU. The kernel's reasoning-blank node declares the refs it
+// blanked; the host maps them to rids (m<rid> on the egress plane) and passes
+// them down as reasoningBlankRids. A non-system U on a declared rid is the
+// kernel's own blanking of an already-booked reasoning row, never client drift.
+// Fail-closed: a rid the kernel never declared stays a fault.
+function isReasoningBlankU(op: EgressOp, reasoningBlankRids: ReadonlySet<number> | undefined): boolean {
+    if (op.type !== "U") return false;
+    if (reasoningBlankRids === undefined || op.rid === undefined) return false;
+    return reasoningBlankRids.has(op.rid);
+}
+
 // #8856: a U op whose bytes differ from its ledger row ONLY in the
 // citation-tag layer is server-metadata asymmetry, not client content
 // drift — the ledger row was stamped at record time (#8759), the client
@@ -940,9 +982,10 @@ function egressStripLeadingTagText(text: string): string {
 }
 
 /** Echo comparison: content-equal ignoring the tag layer AND the server-managed
- *  id (h_ / acp_flow / r<rid>) — an echoed line re-hashed by the kernel differs
- *  from the ledger row only in that transient fingerprint (a res row's id is
- *  r<rid>; the echo's is whatever the kernel minted). */
+ *  id (h_ / acp_flow / r<rid> / the "" birth marker) — an echoed line re-hashed
+ *  by the kernel differs from the ledger row only in that transient fingerprint
+ *  (a res row's id is r<rid>; the echo's is whatever the kernel minted; a row
+ *  born "" (#8949) before its stamp lands carries the empty marker). */
 export function egressEchoContentEq(a: string, b: string): boolean {
     const normalize = (raw: string): string | undefined => {
         let p: unknown;
@@ -950,7 +993,13 @@ export function egressEchoContentEq(a: string, b: string): boolean {
         if (typeof p !== "object" || p === null || Array.isArray(p)) return undefined;
         const rec = { ...(p as Record<string, unknown>) };
         const id = rec.id;
-        if (typeof id === "string" && (EGRESS_H_ROOT_RE.test(elementOfCore(id).element) || EGRESS_R_ROOT_RE.test(elementOfCore(id).element) || FLOW_PLACEHOLDER_RE.test(elementOfCore(id).element))) delete rec.id;
+        // #9271: "" is the #8949 no-id BIRTH marker — a plane row is born
+        // without an id and only the record leg's res-rewrite (or the ingress
+        // stamp) ever gives it a server id, so "" belongs to the same
+        // server-managed id class as h_ / r<rid> / acp_flow and must not count
+        // as content drift: a born "" row has to compare equal to its stamped
+        // r<rid> echo, or the #8908/#8953 absorption never fires.
+        if (typeof id === "string" && (id === "" || EGRESS_H_ROOT_RE.test(elementOfCore(id).element) || EGRESS_R_ROOT_RE.test(elementOfCore(id).element) || FLOW_PLACEHOLDER_RE.test(elementOfCore(id).element))) delete rec.id;
         // The kernel re-stamps these volatile sidecar fields per request (the
         // citation renderer mints `ts` at first sight and re-renders wireIndex /
         // ledgerSeq), and none of them is message content — an echoed line that
@@ -1034,7 +1083,16 @@ export function stampEgressOpCitations(sessionId: string, ops: readonly EgressOp
         // serve-from-log rebuild. The kernel's own renderTags policy
         // ("text-plus-tool-result") never tags tool-call cores either. These
         // rows are exempt from owner assertion #1 — called out in the #8856 PR.
-        if (rec.contentType === "tool-call") continue;
+        if (rec.contentType === "tool-call") {
+            // #9276: the exemption is about TAGGING only — the res id rewrite
+            // to r<rid> (owner directive 2026-12-19: "a res row's identity is
+            // the server rid, never a content hash") must still PERSIST here.
+            // Dropping it left the recorded row with its h_ id, so every echo
+            // of the row re-minted a fresh rid at ingress (spent, never
+            // recorded → permanent rid holes, #9276). Text stays byte-identical.
+            if (resIdRewritten) op.bytes = JSON.stringify(rec);
+            continue;
+        }
         const text = typeof rec.text === "string" ? rec.text : "";
         const leading = LEADING_ACP_TAG_RE.exec(text);
         // Already canonical: same rid and the right direction. A req tag without
@@ -1107,6 +1165,13 @@ export function recordEgressTurn(args: {
     baseSeq?: number;
     conversation: readonly EgressSourceMsg[];
     systemText: string | undefined;
+    /** #9275: the client's RAW system (A) for this turn — what the system
+     *  row's `sys_in` carries (the sticky copy the pf-lane delta arm and the
+     *  incremental lane read back as the client's system, NOT the assembled
+     *  outbound). Omitted = legacy single-text stamp (`sys_in` = systemText,
+     *  callers that do not hold the split). `""` is a DECLARED no-system:
+     *  `sys_in` is left unwritten, never overwritten with the assembled text. */
+    systemInput?: string;
     nowMs: number;
     refMap?: EgressRefMap;
     /** #7664 (PR-A): when present (the egress-on latch is set), the
@@ -1164,6 +1229,13 @@ export function recordEgressTurn(args: {
      *  said it clipped this row), never by inspecting the bytes. Fail-closed:
      *  a rid the kernel never declared stays a fault. */
     truncatedRids?: ReadonlySet<number>;
+    /** #9176: the set of ledger rids the KERNEL's reasoning-blank node declared
+     *  it blanked in this compress (fold). The fold booking maps the kernel's
+     *  declared refs (m<rid> on the egress plane) to rids and passes them in; a
+     *  non-system U on one of those rids is exempt from the armed U-gate by
+     *  PROVENANCE (the kernel blanked it), never by inspecting the bytes.
+     *  Fail-closed: a rid the kernel never declared stays a fault. */
+    reasoningBlankRids?: ReadonlySet<number>;
     /** #8970 (deferred req booking — the issue's final rule: book the req
      *  only at res done): when present (and the turn is not a compress fold),
      *  the append does NOT run at prepare time. The fully-computed batch
@@ -1185,6 +1257,28 @@ export function recordEgressTurn(args: {
         projected: EgressViewRow[];
     }) => void;
 }): EgressViewRow[] {
+    return recordEgressTurnCore(args, false);
+}
+
+/**
+ * #9232 (turn-delta half): the per-turn recording entry — the DELTA contract.
+ *
+ * Same pipeline as recordEgressTurn (separator gate, echo reconciliation,
+ * chain guard, citation invariant, the armed U-gate with its provenance
+ * exemptions), but the armed full-duplicate VIEW assertion does not run here:
+ * this entry's product IS the delta (fresh rows → I, bound-and-changed rows →
+ * U, byte-identical survivors → no op, never D), and the armed U-gate above is
+ * its guard — provenance or fault, unchanged. The view assertion guards the
+ * view-recording contract (recordEgressTurn, armed); the production per-turn
+ * seam (recordEgressTurnSafely) no longer produces a view, so it no longer
+ * feeds the assertion. Untouched, per owner ruling: 断言本身没错,错的是喂给
+ * 它全量视图.
+ */
+export function recordEgressTurnDelta(args: Parameters<typeof recordEgressTurn>[0]): EgressViewRow[] {
+    return recordEgressTurnCore(args, true);
+}
+
+function recordEgressTurnCore(args: Parameters<typeof recordEgressTurn>[0], deltaMode: boolean): EgressViewRow[] {
     const { store, sessionId, conversation, systemText, nowMs } = args;
     let prev = args.prev;
     let baseSeq = args.baseSeq;
@@ -1328,7 +1422,7 @@ export function recordEgressTurn(args: {
     if (
         args.chainDeclared === true
         && args.reanchor !== true
-        && ops.some((op) => op.type === "D" || (op.type === "U" && op.rid !== 0 && !isServerIdMigrationU(op, prev) && !isIdRemintU(op, prev) && !isTagOnlyU(op, prev) && !isKernelTruncationU(op, args.truncatedRids)))
+        && ops.some((op) => op.type === "D" || (op.type === "U" && op.rid !== 0 && !isServerIdMigrationU(op, prev) && !isIdRemintU(op, prev) && !isTagOnlyU(op, prev) && !isKernelTruncationU(op, args.truncatedRids) && !isReasoningBlankU(op, args.reasoningBlankRids)))
     ) {
         throw new EgressChainAnchorError(
             `previous_response_id chain declaration unverifiable (no response-id registry exists server-side) and recording this turn would rewrite or retire existing ledger rows (session ${sessionId}) — the ledger is NOT re-based on a chain tail; nothing was recorded, recovery is to resend the full input without previous_response_id`,
@@ -1367,9 +1461,12 @@ export function recordEgressTurn(args: {
         // D-gate it fed was retired in #8908 (the parameter was already dead
         // in the gate body), and the gate's system-U exemption now keys on
         // the sentinel rid 0 instead of the msgid constant.
-        assertEgressOpsInvariants(sessionId, prev, next, ops, args.reanchor === true, args.blockLedger, args.truncatedRids);
-        // 2026-12-22 (owner ruling): pure full-duplicate-write assertion.
-        assertNoFullDuplicateWrites(prev, next);
+        assertEgressOpsInvariants(sessionId, prev, next, ops, args.reanchor === true, args.blockLedger, args.truncatedRids, args.reasoningBlankRids);
+        // 2026-12-22 (owner ruling): pure full-duplicate-write assertion —
+        // guards the VIEW-recording contract (this entry, armed). The delta
+        // contract (recordEgressTurnDelta, #9232) has no view product: its
+        // ops ARE the delta, and the armed U-gate above is its guard.
+        if (!deltaMode) assertNoFullDuplicateWrites(prev, next, args.reasoningBlankRids);
     }
     // #7577 D3: stamp the first-observed wall clock on each I row BEFORE the
     // append — writeOps persists op.ts into the I row's payload. A msgid is
@@ -1379,11 +1476,14 @@ export function recordEgressTurn(args: {
     // flow replay (keyed by the I row's msgid = the kernel raw id) instead of
     // persisted as a kstate map.
     for (const op of ops) if (op.type === "I" && op.ts === undefined) op.ts = nowMs;
-    // Renumber (2026-11-25): the system row carries the client's raw
-    // system (A) alongside the assembled outbound (A+B, its `bytes`) —
-    // the incremental lane's sticky input stops living in the
-    // inc:system ext column for egress-on sessions.
-    if (systemText) for (const op of ops) if ((op.type === "I" || op.type === "U") && op.rid === 0) op.sysIn = systemText;
+    // #9275 (restores the 2026-11-25 renumber's contract): the system row
+    // carries TWO texts — `bytes` = the assembled outbound (client system +
+    // server blocks; what the wire renders), `sys_in` = the client's RAW
+    // system (the sticky copy the pf-lane / incremental-lane consumers read
+    // back). Callers that hold the split pass systemInput; single-text callers
+    // keep stamping the assembled text. A declared "" leaves sys_in unwritten.
+    const sysInText = args.systemInput ?? systemText;
+    if (sysInText) for (const op of ops) if ((op.type === "I" || op.type === "U") && op.rid === 0) op.sysIn = sysInText;
     // #8970 (deferred req booking): when the caller armed a defer (and this
     // is not a compress fold — the fold's booking must never be rollbackable,
     // the compression already happened), the append does NOT run: the
@@ -1412,6 +1512,216 @@ export function recordEgressTurn(args: {
     // keeps its best-effort legacy behavior and the mark is not set.
     try {
         return appendEgressTurnBatch({ store, sessionId, ops, baseSeq, nowMs, prev, ledger: args.blockLedger });
+    } catch (err) {
+        if (egressPlaneGateOn() && !(err instanceof EgressConcurrentWriteError)) markEgressRecordingFault(err);
+        throw err;
+    }
+}
+
+/** #9232: fold-delta declarations → ledger ops. The mapper mirrors
+ *  diffEgressView's op SHAPES and ORDER exactly — D-runs in prev-view
+ *  order (consecutive deleted rows merge), then U in output order, then I
+ *  in output order with fresh rids dense above the frontier — so replaying
+ *  the produced ops over `prev` lands the same view the old full
+ *  re-render's diff would have produced. The delta IS the product; no full
+ *  view is ever built (owner ruling 2026-12-24, #9232: 从根源断绝全量产出,
+ *  not 全量产出后截取增量). Ground truth: tests/egress-fold-delta-9232.test.ts
+ *  pins ops-equivalence against diffEgressView(prev, re-rendered view). */
+export function buildFoldDeltaOps(args: {
+    sessionId: string;
+    prev: EgressViewRow[];
+    /** The fold's input view (egressOpLogSource output) — the id space the
+     *  kernel's delta declarations live in. EgressSourceMsg (the recorder's
+     *  own message shape) — the kernel's CoreMessage delta output is
+     *  assignable to it. */
+    foldSrc: readonly EgressSourceMsg[];
+    deletedIds: readonly string[];
+    inserted: ReadonlyArray<{ afterId: string | null; message: EgressSourceMsg }>;
+    updated: ReadonlyArray<{ id: string; message: EgressSourceMsg }>;
+    ridHighWater: number;
+}): EgressOp[] {
+    const deletedIdSet = new Set(args.deletedIds);
+    // The fold's input id space (egressOpLogSource output). A prev row maps
+    // to a foldSrc row by id: flow rows were re-keyed to `r<own rid>` by
+    // stampFlowNumbers, carriers keep their msgid. A prev row with NO
+    // foldSrc counterpart was EXCLUDED from the fold input (client-id rows,
+    // un-echoed captures) — the old path retired it by absence from the
+    // re-rendered view; the delta declares the same absence.
+    const foldSrcIds = new Set(args.foldSrc.map((m) => m.id));
+
+    // rid frontier — max(highWater, max prev rid). diffEgressView RENUMBERS
+    // a prev row missing a rid (mutating the view); the delta mapper CANNOT —
+    // a rid is the ledger's identity and a silent renumber would retire or
+    // rewrite the wrong row (rule 0: loud). A store view never carries an
+    // invalid rid (egressReplay validates every I rid ≥ 1), so this throws.
+    let rid = Math.max(args.ridHighWater, 0);
+    const prevByRid = new Map<number, EgressViewRow>();
+    const prevByMsgid = new Map<string, EgressViewRow>();
+    for (const r of args.prev) {
+        if (r.msgid === EGRESS_SYSTEM_MSGID) continue;
+        if (typeof r.rid !== "number" || r.rid < 1) {
+            throw new EgressIdentityFaultError(
+                `fold delta: prev row "${r.msgid}" carries no valid ledger rid — the store view is corrupt; refusing to map a delta against it`);
+        }
+        if (r.rid > rid) rid = r.rid;
+        if (!prevByRid.has(r.rid)) prevByRid.set(r.rid, r);
+        if (!prevByMsgid.has(r.msgid)) prevByMsgid.set(r.msgid, r);
+    }
+
+    // id → prev row. Flow rows were re-keyed to `r<own rid>` by
+    // stampFlowNumbers, so the full id matches EGRESS_R_ROOT_RE and the rid
+    // resolves directly; carriers keep their msgid as id. Lookup order:
+    // msgid first (exact), then r-root parse.
+    const resolvePrevRow = (id: string): EgressViewRow => {
+        const byMsgid = prevByMsgid.get(id);
+        if (byMsgid !== undefined) return byMsgid;
+        if (EGRESS_R_ROOT_RE.test(id)) {
+            const byRid = prevByRid.get(Number(id.slice(1)));
+            if (byRid !== undefined) return byRid;
+        }
+        throw new EgressIdentityFaultError(
+            `fold delta: id "${id}" resolves to no ledger row — the delta was computed against a different view than the store holds`);
+    };
+
+    const ops: EgressOp[] = [];
+    // D-runs (prev-view order, consecutive deleted rows merge). The system
+    // row is the carrier — never retired (diffEgressView matches it
+    // positionally; it also breaks a run).
+    let runStart: number | null = null;
+    let runEnd: number | null = null;
+    for (const r of args.prev) {
+        const isSystem = r.msgid === EGRESS_SYSTEM_MSGID;
+        const flowId = `r${r.rid}`;
+        const rowFoldSrcId = foldSrcIds.has(flowId) ? flowId : foldSrcIds.has(r.msgid) ? r.msgid : undefined;
+        const deleted = !isSystem && (rowFoldSrcId === undefined ? true : deletedIdSet.has(rowFoldSrcId));
+        if (deleted) {
+            if (runStart === null) { runStart = r.rid as number; runEnd = r.rid as number; }
+            else runEnd = r.rid as number;
+        } else if (runStart !== null) {
+            ops.push({ type: "D", start: runStart, end: runEnd as number });
+            runStart = null;
+            runEnd = null;
+        }
+    }
+    if (runStart !== null) ops.push({ type: "D", start: runStart, end: runEnd as number });
+
+    // U (output order) — emitted ONLY on a real bytes difference
+    // (diffEgressView's bytes-equal rule: identical survivors produce no
+    // op at all). This path is direction-safe BY CONSTRUCTION, not by tagging:
+    // updates resolve by row id (resolvePrevRow) and survivors emit no op, so
+    // diffEgressView's #8841 direction guard is never consulted here. (An
+    // earlier revision of this comment claimed "every write path stamps a
+    // canonical dir tag" — false for tool-call res rows, which are exactly
+    // the UNTAGGED res rows (#8856 arguments exemption); the conclusion held
+    // anyway because the delta path never looks at direction. #9276 review B.)
+    for (const upd of args.updated) {
+        const prevRow = resolvePrevRow(upd.id);
+        const row = buildEgressViewRows([upd.message] as EgressSourceMsg[], undefined)[0]!;
+        if (prevRow.bytes !== row.bytes) {
+            const u: UpdateOp = { type: "U", rid: prevRow.rid as number, bytes: row.bytes };
+            if (row.role !== undefined) u.role = row.role;
+            ops.push(u);
+        }
+    }
+
+    // I (output order) — fresh rids dense above the frontier; the anchor is
+    // the preceding OUTPUT row's rid (survivor → its ledger rid, earlier
+    // insertion → its fresh rid, null → the system row's sentinel or null).
+    const freshRidById = new Map<string, number>();
+    const systemRow = args.prev.find((r) => r.msgid === EGRESS_SYSTEM_MSGID);
+    for (const ins of args.inserted) {
+        let afterRid: number | null;
+        if (ins.afterId === null) {
+            afterRid = systemRow !== undefined ? (systemRow.rid ?? 0) : null;
+        } else if (freshRidById.has(ins.afterId)) {
+            afterRid = freshRidById.get(ins.afterId)!;
+        } else {
+            afterRid = resolvePrevRow(ins.afterId).rid as number;
+        }
+        const row = buildEgressViewRows([ins.message] as EgressSourceMsg[], undefined)[0]!;
+        const insRid = row.msgid === EGRESS_SYSTEM_MSGID ? 0 : ++rid;
+        freshRidById.set(ins.message.id, insRid);
+        const op: InsertOp = {
+            type: "I",
+            rid: insRid,
+            msgid: row.msgid,
+            after: afterRid,
+            tokens: row.tokens,
+            typeTag: row.type,
+            direction: row.direction ?? "req",
+            bytes: row.bytes,
+        };
+        if (row.role !== undefined) op.role = row.role;
+        if (row.partNum !== undefined) op.partNum = row.partNum;
+        ops.push(op);
+    }
+    return ops;
+}
+
+/** #9232: the fold booking's entry — lands a kernel-computed fold delta
+ *  (computeFoldDelta) into the flow + block ledger in ONE gated append.
+ *  The gated chain mirrors recordEgressTurn's armed chain MINUS the
+ *  view-level assertion: the delta product has no full view to inspect,
+ *  and the armed full-duplicate assertion stays armed for every
+ *  view-producing path. The fix removes the full view, NOT the assertion
+ *  (#9244's skip-the-assertion-while-keeping-the-full-production was
+ *  closed for exactly this reason). The armed per-op U-gate (accepted
+ *  bytes frozen except provenance-exempt U) runs UNCHANGED. No try/catch
+ *  around the caller's fold: a booking failure propagates loudly (owner
+ *  ruling 2026-12-19 — the fold is already committed in session.state).
+ *  reconcileEchoedOrphans is deliberately NOT run: foldSrc is ledger-derived
+ *  (every id is an r<rid> stamp or a carrier msgid), so no echoed client row
+ *  exists in this id space. The separator-id gate (recordEgressTurnCore's
+ *  #9121 throw) is likewise NOT run: foldSrc is ledger-derived and the op-log
+ *  never records separator rows, so a separator cannot reach the delta path. */
+export function recordEgressFoldDelta(args: {
+    store: EgressOpLogStore;
+    sessionId: string;
+    foldSrc: readonly EgressSourceMsg[];
+    deletedIds: readonly string[];
+    inserted: ReadonlyArray<{ afterId: string | null; message: EgressSourceMsg }>;
+    updated: ReadonlyArray<{ id: string; message: EgressSourceMsg }>;
+    systemText: string | undefined;
+    nowMs: number;
+    blockLedger?: EgressBlockLedgerInput;
+    /** #8921: kernel truncation latch rids — U provenance exemption. */
+    truncatedRids?: ReadonlySet<number>;
+    /** #9176: reasoning-blank rids — U provenance exemption. */
+    reasoningBlankRids?: ReadonlySet<number>;
+}): EgressViewRow[] {
+    // Cursor first, view second (recordEgressTurn's contract): a concurrent
+    // writer landing between the reads makes the CAS guard refuse this batch
+    // instead of stacking ops on a moved log.
+    const baseSeq = args.store.egressStateMaxSeq(args.sessionId);
+    const prev = args.store.egressStateView(args.sessionId);
+    const ridHighWater = args.store.egressStateMaxRid?.(args.sessionId) ?? 0;
+    const ops = buildFoldDeltaOps({
+        sessionId: args.sessionId,
+        prev,
+        foldSrc: args.foldSrc,
+        deletedIds: args.deletedIds,
+        inserted: args.inserted,
+        updated: args.updated,
+        ridHighWater,
+    });
+    // The gated chain (recordEgressTurn's armed shape): tag-only-U filter →
+    // citation stamp+invariant → armed per-op U-gate. The view-level
+    // full-duplicate assertion is deliberately absent — there is no view
+    // product to inspect (see the doc above).
+    ops.splice(0, ops.length, ...ops.filter((op) => !isTagOnlyU(op, prev)));
+    stampEgressOpCitations(args.sessionId, ops);
+    assertEgressCitationInvariant(args.sessionId, ops);
+    assertEgressOpsInvariants(args.sessionId, prev, [], ops, false, args.blockLedger, args.truncatedRids, args.reasoningBlankRids);
+    // #7577 D3: first-observed wall clock on each I row (the I row IS the
+    // message's birth).
+    for (const op of ops) if (op.type === "I" && op.ts === undefined) op.ts = args.nowMs;
+    // Shape parity with recordEgressTurn — unreachable on this path (foldSrc
+    // carries no system row, so no I can land at rid 0; the system row's
+    // bytes never change, so no U either). Kept so both append paths stamp
+    // identically if the invariant ever moves.
+    if (args.systemText) for (const op of ops) if ((op.type === "I" || op.type === "U") && op.rid === 0) op.sysIn = args.systemText;
+    try {
+        return appendEgressTurnBatch({ store: args.store, sessionId: args.sessionId, ops, baseSeq, nowMs: args.nowMs, prev, ledger: args.blockLedger });
     } catch (err) {
         if (egressPlaneGateOn() && !(err instanceof EgressConcurrentWriteError)) markEgressRecordingFault(err);
         throw err;
@@ -1510,7 +1820,12 @@ export function recordEgressGenerationOrphanEx(args: {
     beforeRid?: number;
 }): { rid: number; tag: string | null } | null {
     const prev = args.store.egressStateView(args.sessionId);
-    const built = buildEgressViewRows([{ ...args.message, orphan: true }], undefined);
+    // #9293: stamp the upstream response id (resid) — peeked from the per-
+    // session stash the WS transport set when the response was observed — as
+    // this res row's msgid: the ledger-resident chain tail for the responses
+    // delta relay. rid allocation stays diffEgressView's (system-owned).
+    const anchorResid = peekResponseAnchor(args.sessionId);
+    const built = buildEgressViewRows([{ ...args.message, orphan: true, ...(anchorResid !== undefined ? { responseAnchor: anchorResid } : {}) }], undefined);
     const orphanRow = built[0];
     if (orphanRow === undefined) return null;
     // Idempotent: a retry of save() must not duplicate the row. If this exact
