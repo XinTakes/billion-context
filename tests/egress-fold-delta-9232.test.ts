@@ -12,7 +12,7 @@
  * every view-producing path (#9244's skip-the-assertion approach was closed).
  *
  * Ground truth: the delta ops must equal EXACTLY the ops the old full-diff
- * produced (diffEgressView over the re-rendered view), and the landed store
+ * produced (buildFoldOps over the re-rendered view), and the landed store
  * view must equal the replay of those ops. These cases pin that equivalence,
  * the provenance exemptions, the exclusion-retirement edge, and the state
  * parity of computeFoldDelta vs the re-render it replaces.
@@ -36,8 +36,8 @@ import {
     type EgressOpLogStore,
     type EgressSourceMsg,
 } from "../src/storage/egress-record.ts";
-import { diffEgressView, egressReplay, type EgressOp } from "../src/storage/egress-state.ts";
-import { ingressEgressRows, reasoningBlankRidsFromRefs, egressTruncationRids } from "../src/server/egress-lane-io.ts";
+import { buildFoldOps, egressReplay, type EgressOp } from "../src/storage/egress-state.ts";
+import { ingressEgressRows, reasoningBlankRidsFromRefs, egressTruncationRids, foldReasoningReclaimRids } from "../src/server/egress-lane-io.ts";
 import { egressOpLogSource } from "../src/plugin.ts";
 import { createCore, defaultConfig, createInitialState } from "acp-kernel";
 
@@ -159,7 +159,7 @@ test("#9232-1: the delta maps onto EXACTLY the ops the old full-diff produced, a
     // Path A — the OLD fold booking's product: full re-render + full view diff.
     const turnA = kernel.processTurn({ messages: structuredClone(foldSrc) as never, state: structuredClone(foldState), config, renderTags: "none", tokenCount: 800 });
     const highWater = st.egressStateMaxRid?.(sid) ?? 0;
-    const opsA = diffEgressView(prevView, buildEgressViewRows(turnA.messages as never, SYSTEM), highWater, { reanchor: false });
+    const opsA = buildFoldOps(prevView, buildEgressViewRows(turnA.messages as never, SYSTEM), highWater, { reanchor: false });
     // Path B — the delta declarations mapped onto ledger ops.
     const opsB = buildFoldDeltaOps({
         sessionId: sid,
@@ -210,7 +210,7 @@ test("#9232-2: the reasoning-blank U lands via provenance; without the declarati
     assert.ok(rids && rids.size > 0, "the blank declaration is present");
     const turnA = kernel.processTurn({ messages: structuredClone(foldSrc) as never, state: structuredClone(foldState), config, renderTags: "none", tokenCount: 800 });
     const highWater = st.egressStateMaxRid?.(sid) ?? 0;
-    const opsA = diffEgressView(prevView, buildEgressViewRows(turnA.messages as never, SYSTEM), highWater, { reanchor: false });
+    const opsA = buildFoldOps(prevView, buildEgressViewRows(turnA.messages as never, SYSTEM), highWater, { reanchor: false });
     const opsB = buildFoldDeltaOps({
         sessionId: sid,
         prev: prevView,
@@ -344,7 +344,7 @@ test("#9232-6: buildFoldDeltaOps unit pins — consecutive-insert anchor chain, 
         return rows;
     };
     // (a) two consecutive insertions: the second anchors on the FIRST's fresh
-    // rid (freshRidById chain ≡ diffEgressView's `last = insRid`).
+    // rid (freshRidById chain ≡ buildFoldOps's `last = insRid`).
     {
         const prev = prevWithRids([["r1", "one", 1], ["r2", "two", 2]]);
         const ops = buildFoldDeltaOps({
@@ -401,4 +401,64 @@ test("#9232-6: buildFoldDeltaOps unit pins — consecutive-insert anchor chain, 
         });
         assert.deepEqual(ops, [{ type: "D", start: 1, end: 2 }], "empty foldSrc retires the whole flow in one D-run");
     }
+});
+
+test("#9362: the fold declares EVERY reasoning rid it carries — a reasoning U the blank declaration missed still lands (the birth-without-D leak closed)", { timeout: 60_000 }, () => {
+    const { st, sid, SYSTEM, config, foldSrc, foldState } = setup("reasoning");
+    const delta = kernel.computeFoldDelta({ messages: structuredClone(foldSrc) as never, state: structuredClone(foldState) as never, config, tokenCount: 800, renderTags: "none" });
+    // The reasoning row survives the fold in `updated` with changed (blanked) bytes.
+    const reasoningUpdated = delta.updated.filter((u) => u.message.contentType === "reasoning");
+    assert.ok(reasoningUpdated.length > 0, "the fold delta carries the reasoning row");
+    // Simulate the #9362 production gap: the kernel's blank declaration MISSES the
+    // reasoning rid (reasoningBlankRefs empty — as when the row is below the blank
+    // threshold but its bytes still change on the fold re-render; production rid 154).
+    const gapDelta = { ...delta, reasoningBlankRefs: [] };
+    const blankRidsOnly = reasoningBlankRidsFromRefs(gapDelta.reasoningBlankRefs);
+    assert.equal(blankRidsOnly.size, 0, "the blank declaration missed the reasoning rid");
+    // Without the fix's declaration the armed U-gate faults — the #9362 leak: the whole
+    // booking aborts atomically, so neither the D-retirement nor the carrier lands and
+    // the block is left born-but-never-retired (gate [5] "块出生没有退休批次").
+    assert.throws(
+        () => recordEgressFoldDelta({ store: st, sessionId: sid, foldSrc, deletedIds: gapDelta.deletedIds, inserted: gapDelta.inserted, updated: gapDelta.updated, systemText: SYSTEM, nowMs: 2_000, reasoningBlankRids: blankRidsOnly }),
+        EgressInvariantFaultError,
+        "a reasoning U the blank declaration missed faults without the complete declaration",
+    );
+    assert.equal(uRows(st, sid).length, 0, "the fault is atomic — nothing was written");
+    // The fix: declare every reasoning rid the delta carries (from `updated`), not just
+    // the ones the kernel's blank node happened to zero — through the REAL production
+    // helper, so a wiring regression in src/plugin.ts is caught here.
+    const reasoningReclaimRids = foldReasoningReclaimRids(gapDelta.reasoningBlankRefs, gapDelta.updated);
+    assert.ok(reasoningReclaimRids.size > 0, "the fix's declaration covers the reasoning rid");
+    // With it the booking lands: the carrier is live and the covered rows retire — the
+    // D-retirement + carrier #9362 lost, now written.
+    const postView = recordEgressFoldDelta({ store: st, sessionId: sid, foldSrc, deletedIds: gapDelta.deletedIds, inserted: gapDelta.inserted, updated: gapDelta.updated, systemText: SYSTEM, nowMs: 2_000, reasoningBlankRids: reasoningReclaimRids, truncatedRids: egressTruncationRids(foldState) });
+    assert.ok(postView.some((r) => r.type === "acp_summary"), "the carrier lands");
+    for (const deletedId of gapDelta.deletedIds) {
+        const serverRid = /^r(\d+)$/.exec(deletedId)?.[1];
+        if (serverRid) assert.ok(!postView.some((r) => r.rid === Number(serverRid)), `rid ${serverRid} retired (the D-retirement #9362 lost)`);
+    }
+});
+
+test("#9362 negative: the complete reasoning declaration does NOT exempt non-reasoning drift — the fold U-gate stays armed", { timeout: 60_000 }, () => {
+    const { st, sid, SYSTEM, config, foldSrc, foldState } = setup("reasoning");
+    const delta = kernel.computeFoldDelta({ messages: structuredClone(foldSrc) as never, state: structuredClone(foldState) as never, config, tokenCount: 800, renderTags: "none" });
+    const reasoningRids = foldReasoningReclaimRids(delta.reasoningBlankRefs, delta.updated);
+    assert.ok(reasoningRids.size > 0, "the delta carries a reasoning rid to declare");
+    // Simulate non-reasoning drift: change the bytes of a surviving TEXT row.
+    const textIdx = delta.updated.findIndex((u) => u.message.contentType !== "reasoning");
+    assert.ok(textIdx >= 0, "the delta carries a non-reasoning survivor");
+    const drifted = {
+        ...delta,
+        updated: delta.updated.map((u, i) =>
+            i === textIdx ? { ...u, message: { ...u.message, text: `${u.message.text ?? ""} DRIFT` } } : u,
+        ),
+    };
+    // The reasoning U is exempt, but the TEXT drift U is not → still faults. The
+    // declaration is provenance-scoped to reasoning rows, not a blanket exemption.
+    assert.throws(
+        () => recordEgressFoldDelta({ store: st, sessionId: sid, foldSrc, deletedIds: drifted.deletedIds, inserted: drifted.inserted, updated: drifted.updated, systemText: SYSTEM, nowMs: 2_000, reasoningBlankRids: reasoningRids, truncatedRids: egressTruncationRids(foldState) }),
+        EgressInvariantFaultError,
+        "non-reasoning drift faults even with the complete reasoning declaration",
+    );
+    assert.equal(uRows(st, sid).length, 0, "the fault is atomic — nothing was written");
 });
