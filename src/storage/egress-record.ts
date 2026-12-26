@@ -74,6 +74,42 @@ export class EgressAuthorityRejectError extends Error {
     }
 }
 
+/** #9434 (rule 0 / #8991): the egress plane gate is ON but no op-log store is
+ * available (persistence disabled, sqlite sidecar missing, or a network
+ * backend). With a null store the codecs mint "" message ids that the kernel's
+ * assignRefs silently skips → empty session refs → compress/fold permanently
+ * broken, committed without any error. Refuse the turn loudly instead of
+ * degrading (rule 0). Thrown by the lane identity seam and the codex-compact
+ * forge; rethrown into the server funnel by the lane catch so the generic
+ * 502 "acp-proxy failure" — which would misattribute a deterministic config
+ * fault to upstream/transport — can never swallow it. */
+export class EgressStoreMissingError extends Error {
+    constructor(message: string) {
+        super(message);
+        this.name = "EgressStoreMissingError";
+    }
+}
+
+/** #9434 MINOR-2: honest store-missing diagnostic. The op-log store reads null for
+ *  two real reasons, which SessionStore.sidecarDownReason() distinguishes:
+ *  "sidecar-disabled" = a backend IS open but exposes no sqlite op-log lane — a
+ *  network backend (e.g. mysql) has no local sqlite sidecar by design;
+ *  "sidecar-missing" = no backend is open at all — persistence is disabled by
+ *  configuration, or the sqlite sidecar failed to open (transient, may recover on
+ *  its own). Prescribing "provide an op-log store" is wrong advice for either, so
+ *  the message names which case applies and points at the two real remedies —
+ *  inspect storage, or turn the plane off — instead of guessing. */
+export function egressStoreMissingMessage(
+    sessionId: string,
+    context: string,
+    sidecarDown: "sidecar-missing" | "sidecar-disabled",
+): string {
+    const state = sidecarDown === "sidecar-disabled"
+        ? "the configured storage backend exposes no sqlite op-log lane (a network backend such as mysql has no local sqlite sidecar by design)"
+        : "no op-log backend is open (persistence is disabled by configuration, or the sqlite sidecar failed to open and may recover on its own)";
+    return `[${sessionId}] ${context}: egress plane gated ON but ${state} — refusing to run with a broken identity model (rule 0 / #8991: no silent degradation). Inspect storage/sidecar status, or set BILI_ROLLOUT_EGRESS_PLANE=0 to disable the plane (#9434)`;
+}
+
 // #8098 (owner ruling 2026-12-02): the kernel content-hash id shape
 // (EGRESS_H_ROOT_RE) and the 400-class EgressIdentityFaultError now live in
 // egress-state.ts — the flow WRITE chokepoint throws them there (2026-12-09
@@ -1725,6 +1761,24 @@ export function recordEgressFoldDelta(args: {
     // bytes never change, so no U either). Kept so both append paths stamp
     // identically if the invariant ever moves.
     if (args.systemText) for (const op of ops) if ((op.type === "I" || op.type === "U") && op.rid === 0) op.sysIn = args.systemText;
+    // #9414: a fold that BIRTHS blocks must RETIRE ledger rows. The block plane
+    // and the message plane ride the same write (appendEgressTurnBatch), but
+    // D-retirements come ONLY from the delta (deletedIds + absence). If the
+    // ledger births blocks the materialized view does not already hold while the
+    // delta emits no D, the new blocks' coverage does not match the rid-keyed
+    // flow — the fold's message view diverged from the ledger's normed flow and
+    // the blocks would be born WITHOUT retiring the originals (#9414: folded
+    // originals stay alive in egress_flow, the fold-delete convention broken).
+    // Fail loud (rule 0) instead of silently writing orphaned blocks.
+    if (args.blockLedger && typeof args.store.egressBlockView === "function") {
+        const storedBlocks = args.store.egressBlockView(args.sessionId);
+        const birthed = (args.blockLedger.state.blocks ?? []).filter((b) => !storedBlocks.has(b.blockId));
+        if (birthed.length > 0 && !ops.some((op) => op.type === "D")) {
+            throw new EgressInvariantFaultError(
+                `#9414: fold birthed ${birthed.length} block(s) (${birthed.slice(0, 3).map((b) => b.blockId).join(", ")}${birthed.length > 3 ? ", …" : ""}) but the delta retired no ledger rows (no D op) — the blocks' coverage does not match the rid-keyed flow. Refusing to write orphaned blocks; the fold's message view diverged from the ledger's normed flow.`,
+            );
+        }
+    }
     try {
         return appendEgressTurnBatch({ store: args.store, sessionId: args.sessionId, ops, baseSeq, nowMs: args.nowMs, prev, ledger: args.blockLedger });
     } catch (err) {
@@ -2060,6 +2114,16 @@ function ledgerEgressBlocks(
         if (ops.length === 0) return;
         store.egressBlockAppendOps(sessionId, ops, serializeKstateResidual(ledger.state), nowMs);
     } catch (err) {
+        // #9414: a hard IDENTITY fault (buildEgressBlockSnapshots rejecting an
+        // h_ content-hash coverage id) is a bug, not a transient write failure —
+        // rethrow it so it stays loud (rule 0 / owner: errors must surface, not
+        // be silently swallowed). The best-effort "self-heals next turn"
+        // discipline below is for TRANSIENT failures only (busy/locked/IO): the
+        // flow already advanced, so a transient block-ledger write must not fail
+        // the turn. An identity fault will never self-heal (the orphan block is
+        // deterministically in the ledger every turn), so swallowing it would
+        // silently persist the #9414 corruption.
+        if (err instanceof EgressIdentityFaultError) throw err;
         loggerLog(
             "warn",
             `[storage] egress session=${sessionId}: block ledger not recorded this turn (self-heals next turn): ${String(err)}`,

@@ -4,6 +4,7 @@ import { keepResponseId as knobKeepResponseId } from "../knobs.js";
 import { coreToResponsesWithToolImages as coreToResponses, patchResponsesInputWithToolImages as patchResponsesInput, mergeAdjacentConfigurationUpdates } from "../responses-tool-output.js";
 import { buildVisibilityMarker } from "./core.js";
 import { hoistTrappedToolItems } from "../tool-pair-order.js";
+import { joinResponsesSystemSections } from "../responses-system-sections.js";
 import { hashId, strippedResponseIdWarning } from "../util.js";
 import { composeStreamFilters, createBiliArtifactFilter, createIdentityStreamFilter, createMarkerLineFilter, createTagEchoFilter, stripResponsesText, containsBiliInternalText, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, ACP_NAME_ALT, type TagEchoFilter } from "./tag-echo-filter.js";
 import { degenerateTurnWarning } from "../degenerate-turn.js";
@@ -45,6 +46,17 @@ const LEGACY_MARKER_MESSAGE_ID_PREFIX = "marker-";
 
 function proxyMessageItemId(outputIndex: number): string {
     return `${PROXY_MESSAGE_ID_PREFIX}${Date.now()}-${outputIndex}`;
+}
+
+// #9470: reasoning-item ids bili mints. The provider form is `rs_*` (opaque
+// provider-issued ids, adapter header #242), so locally minted reasoning
+// items ride the same `rs_` prefix — the Codex backend's id validation is
+// prefix-shaped (WC-015/#2374: message ids must begin with "msg"), and an
+// upstream-shaped `rs_` prefix is the safe analogue for reasoning items.
+const PROXY_REASONING_ID_PREFIX = "rs_proxy_";
+
+function proxyReasoningItemId(outputIndex: number): string {
+    return `${PROXY_REASONING_ID_PREFIX}${Date.now()}_${outputIndex}`;
 }
 
 function isBiliMessageId(id: unknown): id is string {
@@ -296,6 +308,35 @@ export function buildMessageItemSequence(itemId: string, outputIndex: number, te
     );
 }
 
+// #9470: the reasoning-channel twin of buildMessageItemSequence. The #9036
+// wire anchor rides a reasoning item (OpenCode renders reasoning items folded
+// — a text block interleaves with the tool-call grouping), so the anchor's
+// SSE sequence is the reasoning-summary lifecycle: item added (empty summary)
+// -> summary part added -> summary text delta/done -> part done -> item done
+// (whole summary carried). Same six-event shape as a message item, with the
+// reasoning item's summary carrier (summary_text parts) instead of a message
+// item's content carrier (output_text parts).
+export function buildReasoningItemSequence(itemId: string, outputIndex: number, text: string): Buffer {
+    const item = { type: "reasoning", id: itemId, summary: [] as unknown[] };
+    const part = { type: "summary_text", text: "" };
+    const doneItem = {
+        type: "reasoning",
+        id: itemId,
+        summary: [{ type: "summary_text", text }],
+    };
+    return Buffer.from(
+        [
+            `event: response.output_item.added\ndata: ${JSON.stringify({ type: "response.output_item.added", output_index: outputIndex, item })}\n\n`,
+            `event: response.reasoning_summary_part.added\ndata: ${JSON.stringify({ type: "response.reasoning_summary_part.added", item_id: itemId, output_index: outputIndex, summary_index: 0, part })}\n\n`,
+            `event: response.reasoning_summary_text.delta\ndata: ${JSON.stringify({ type: "response.reasoning_summary_text.delta", item_id: itemId, output_index: outputIndex, summary_index: 0, delta: text })}\n\n`,
+            `event: response.reasoning_summary_text.done\ndata: ${JSON.stringify({ type: "response.reasoning_summary_text.done", item_id: itemId, output_index: outputIndex, summary_index: 0, text })}\n\n`,
+            `event: response.reasoning_summary_part.done\ndata: ${JSON.stringify({ type: "response.reasoning_summary_part.done", item_id: itemId, output_index: outputIndex, summary_index: 0, part: { type: "summary_text", text } })}\n\n`,
+            `event: response.output_item.done\ndata: ${JSON.stringify({ type: "response.output_item.done", output_index: outputIndex, item: doneItem })}\n\n`,
+        ].join(""),
+        "utf8",
+    );
+}
+
 function buildFunctionCallEvents(fc: ToolCallEmit, itemId: string, outputIndex: number): Buffer {
     const args = fc.arguments;
     return Buffer.from(
@@ -333,7 +374,7 @@ function buildCompleted(responseObj: Record<string, unknown> | null): Buffer {
     );
 }
 
-export function createResponsesAdapter(textProtocol?: boolean, projection?: ResponsesProjection, absorbName?: string, flowSystem: string = ""): CompressLoopAdapter {
+export function createResponsesAdapter(textProtocol?: boolean, projection?: ResponsesProjection, absorbName?: string, flowSystem: string = "", extraDeveloperSections: readonly string[] = []): CompressLoopAdapter {
     const suppressTextLifecycle = !!textProtocol;
     let outputIndex = 0;
     let responseObj: Record<string, unknown> | null = null;
@@ -390,8 +431,12 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
             // the single developer section the steady wire sent (byte-identical
             // head across main and fold round, #6922 seam parity). No dynamic
             // fallback: "" (the table's truth: no system) injects nothing.
-            const withDev = flowSystem.length > 0
-                ? injectResponsesDeveloperMessage(inputItems, flowSystem, projection?.headRole ?? "developer")
+            // #9389: the forged summaries ride INSIDE the same head section the
+            // steady wire sent (head bytes first, digest after), so the round-2
+            // render stays byte-identical to prepare (#6922 seam parity).
+            const headSections = [flowSystem, ...extraDeveloperSections].filter((s) => s.length > 0);
+            const withDev = headSections.length > 0
+                ? injectResponsesDeveloperMessage(inputItems, joinResponsesSystemSections(headSections), projection?.headRole ?? "developer")
                 : inputItems;
             const rebuilt: Record<string, unknown> = { ...requestBody, input: withDev };
             // #1954: same as the HTTP path — warn when we strip a non-empty
@@ -813,6 +858,11 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
 
         emitText(delta) {
             return buildMessageItemSequence(proxyMessageItemId(outputIndex), outputIndex++, delta);
+        },
+        // #9470: the #9036 wire anchor rides the reasoning channel (a folded
+        // thinking pane), never a text block — see buildReasoningItemSequence.
+        emitReasoning(delta) {
+            return buildReasoningItemSequence(proxyReasoningItemId(outputIndex), outputIndex++, delta);
         },
         // #8920: splice the record-time acp tag into the first output_text.delta so it
         // leads the item. Responses assembles content by output_index, so a separate

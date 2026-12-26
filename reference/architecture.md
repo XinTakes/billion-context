@@ -40,13 +40,15 @@ billion-context/
 │   │   ├── attribution-status.ts #   Takeover-failure visibility from host attribution reports (#3581)
 │   │   ├── dsh-authored-compaction.ts #   Bili-authored dsh compaction: answers the summarize call locally (#3733)
 │   │   ├── dsh-session-gate-store.ts #   Server-side persistence for the DSH million-context session gate: one row per session in the unified session_ext namespace (#9180)
-│   │   ├── fastpath.ts           #   Watermark fastpath: full-resend turns decode head + tail only (#5403)
+│   │   ├── fastpath.ts           #   Window re-key helper for the egress probe; watermark fastpath retired (#9435)
 │   │   ├── fastpath-scan.ts      #   Zero-decode structural span scan of chat-completions bodies (#5403)
 │   │   ├── egress-anchor.ts      #   Egress wire anchor: <bili-anchor rid="N"> minted after the reply's LAST booked ledger row (any content type); recognised-only fork marker for the incremental probe — never enters the flow table / ledger / kernel (#9036)
 │   │   ├── egress-incremental.ts #   Egress-plane incremental resend for the anonymous proxy lane: rid anchor (the echoed res ACP tag) decodes only the turn tail, prefix seed rebuilt from the op-log ledger — all four wire protocols (#8966)
 │   │   ├── lane-decisions.ts     #   Single resolver for per-lane gating decisions (#3417), and the one shared nudge decision (computeNudgeDecision) the four lanes funnel into (#9174)
 │   │   ├── lane-config.ts        #   Shared lane-config helpers: protocol-agnostic config resolution for the orchestration spine (runLane) and the relay (#9174)
 │   │   ├── lane-converters.ts    #   Four-protocol wire converter registry — the conversion layer after the prepare-*/lane-adapter-* deletion (#9174)
+│   │   ├── client-entry.ts       #   Client entry layer: codex echo normalization, compaction-form detection, trigger-form local forge dispatch — the lane spine stays protocol-agnostic (#9389)
+│   │   ├── codex-forge.ts        #   Codex native-compaction forge producer: trigger/prompt/endpoint forms, echoed-item normalization, forged-summary capture and re-anchor stamp (#9389)
 │   │   ├── lane-run.ts           #   THE single protocol-agnostic lane spine: one orchestration for all four wire lanes, called from one place (handle.ts) (#9174)
 │   │   ├── lane-runtime.ts       #   Shared request-pipeline contract for the four wire lanes: what a lane adapter is and must satisfy (#9174)
 │   │   ├── pi-subagent-channel.ts #   Channel fallback for pi-subagent children missing ACP tools (#2268)
@@ -124,6 +126,7 @@ billion-context/
 │   ├── affinity-simhash.ts       # 64-bit simhash + Hamming chain alignment for rewritten histories (#2265)
 │   ├── cache-warn.ts             # Upstream prompt-cache collapse warning (#499)
 │   ├── cache-ledger.ts           # Per-round cache usage ledger (wire-protocol aware, #1536)
+│   ├── proxy-state.ts            # Settle-time snapshot sink: usage anchor + self-heal suppression -> session_ext bili:state row (#9413)
 │   ├── billing.ts                # Per-model USD prices (#4899): billing.prices overrides > models.dev; stamps per request, bills session.stats.costUsd; panel $ faces derive live from the current price table incl. a compression payback view
 │   ├── acp-status.ts             # acp_status payload (ranges/nudge recomputed live)
 │   ├── acp-panel.ts              # Cache report wrapper for transcript display
@@ -147,6 +150,7 @@ billion-context/
 │   ├── compat-roles.ts           # Wire-compat role rewrite resolution (learn-on-failure)
 │   ├── compat-drop.ts            # compat.dropFields validation
 │   ├── codex-compact.ts          # Codex compact mode intercept/pass (knob-resolved)
+│   ├── responses-system-sections.ts # Responses head developer message section joining — one separator source for the steady turn and the compress-loop round 2 (#6922/#9389)
 │   ├── codex-models.ts           # Codex bundled model-table snapshot
 │   ├── codex-models-snapshot.json # Bundled codex model table data (openai/codex main snapshot)
 │   ├── registry.ts               # models.dev context-window registry (live-first, snapshot floor)
@@ -174,6 +178,7 @@ billion-context/
 │   │   ├── egress-fold.ts          #   Egress atomic fold write: message batch + block batch committed in ONE db.transaction (all-or-nothing fold; a corrupt block batch rolls back the whole write, the message plane is retried alone) (#8312, rollout egressPlane)
 │   │   ├── egress-record.ts        #   Egress op-log RECORDING: build the outbound view rows, diff vs prev, append sparse ops, fold-triggered compaction (#7398, rollout egressPlane)
 │   │   ├── egress-usage.ts         #   Egress usage event stream: the cache-ledger mutations as an append-only M/S/F op log (append/fork/delete, restart replay rows, usage:stats materialization) (owner ruling 2026-11-27, rollout egressPlane)
+│   │   ├── proxy-state.ts           #   Session bookkeeping snapshot in session_ext: usage anchor + self-heal suppression, written at each settle, restored on cold load (#9413)
 │   │   ├── egress-serve.ts         #   Egress op-log SERVE: rebuild the outbound elements from the self-contained op-log rows (byte-identity chain, ladder recovery, whole-turn degrade) + shadow byte comparison (#7398, rollout egressPlane)
 │   │   ├── ingest.ts             #   Legacy → unified row mapping + legacy view rebuild (#2671)
 │   │   ├── integrity-check.ts    #   Cached + background quick_check off the boot critical path (#4609)
